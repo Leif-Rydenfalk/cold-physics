@@ -1,0 +1,36 @@
+namespace cold_physics
+
+test "coincident mixed tiers conserve momentum and count contacts" {
+    let big = Particle { x: 5.0, y: 5.0, u: 0.0, v: 0.5, radius: 1.0, inv: 1.0 }
+    let small = Particle { radius: 0.5, inv: 4.0, v: -0.5, ..big }
+    let far = Particle { x: 10.0, ..big }
+    let items: Vec<Particle> = [big, small, far]
+    let result = reference(items)
+    assert result[0].density == 2.0
+    assert result[0].contacts == 1
+    assert result[0].du < 0.0
+    assert result[0].dv < 0.0
+    assert std.f64.abs(result[0].du + result[1].du/4.0) < 0.00000001
+    assert std.f64.abs(result[0].dv + result[1].dv/4.0) < 0.00000001
+    assert result[2].density == 1.0
+    assert result[2].contacts == 0
+    assert result[2].du == 0.0
+}
+
+test "density across cell boundary and pinned obstacles" {
+    let wall = Particle { x: 3.1, y: 3.0, u: 0.0, v: 0.0, radius: 1.0, inv: 0.0 }
+    let items: Vec<Particle> = [wall, Particle { x: 4.7, inv: 1.0, ..wall }]
+    let result = reference(items)
+    assert std.f64.abs(result[0].density - 1.125) < 0.00000001
+    assert result[0].du == 0.0
+    assert result[1].du > 0.0
+    assert advance(wall, result[0], 10.0, 10.0, 1.0).x == wall.x
+}
+
+test "semi implicit advance reflects only outward velocity" {
+    let p = Particle { x: 1.25, y: 5.0, u: -1.0, v: 0.0, radius: 1.0, inv: 1.0 }
+    let response = Response { du: 0.0, dv: 1.0, density: 1.0, contacts: 0 }
+    let q = advance(p, response, 10.0, 10.0, 0.5)
+    assert q.x == 1.0 && q.u == 0.5
+    assert q.y == 5.25 && q.v == 0.5
+}

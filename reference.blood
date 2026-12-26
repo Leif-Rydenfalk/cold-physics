@@ -1,0 +1,79 @@
+// foreman/win-8582.1
+namespace cold_physics
+
+@derive(Copy)
+pub struct Particle { x: f64, y: f64, u: f64, v: f64, radius: f64, inv: f64 }
+
+@derive(Copy)
+pub struct Response { du: f64, dv: f64, density: f64, contacts: u64 }
+
+priv fn tier(radius: f64) -> u64 {
+    let bound = 0.03125
+    let level: u64 = 0
+    while bound < radius { bound *= 2.0; level += 1 }
+    level
+}
+
+/// Small-scene reference for checking GPU results. Each unordered pair is
+/// evaluated once per pass in double precision, without spatial indexing.
+pub fn reference(particles: Vec<Particle>) -> Vec<Response> {
+    let n = particles.len()
+    let out = Vec.filled<Response>(n, Response { du: 0.0, dv: 0.0, density: 1.0, contacts: 0 })
+    for pass in 0..2 {
+        for i in 0..n {
+            let p = particles[i]
+            for j in (i + 1)..n {
+                let q = particles[j]
+                let x = p.x - q.x
+                let y = p.y - q.y
+                let d = std.f64.sqrt(x*x + y*y)
+                let r = p.radius + q.radius
+                if d >= 1.6*r { continue }
+                let w = 1.0 - d/(1.6*r)
+                if pass == 0 {
+                    out[i].density += w*w*w
+                    out[j].density += w*w*w
+                    if d < r {
+                        out[i].contacts += 1
+                        out[j].contacts += 1
+                    }
+                    continue
+                }
+                if p.inv + q.inv == 0.0 { continue }
+                let nx = if d > 0.0000001 { x/d } else if tier(p.radius) <= tier(q.radius) { 1.0 } else { -1.0 }
+                let ny = if d > 0.0000001 { y/d } else { 0.0 }
+                let u = q.u - p.u
+                let v = q.v - p.v
+                let a = out[i].density
+                let b = out[j].density
+                let pressure = 0.024*r*std.num.max(0.0, a+b-2.15)*w*w
+                let surface = 0.0015*r*w*(1.0-w)
+                let contact = if d < r { 0.14*(r-d) + 0.24*std.num.max(nx*u+ny*v, 0.0) } else { 0.0 }
+                let viscosity = 0.045*w*w + (if d < r { 0.025 } else { 0.0 })
+                let impulse = (pressure+contact-surface)/(a*b)
+                let du = (nx*impulse + viscosity*u)/(p.inv+q.inv)
+                let dv = (ny*impulse + viscosity*v)/(p.inv+q.inv)
+                out[i].du += p.inv*du
+                out[i].dv += p.inv*dv
+                out[j].du -= q.inv*du
+                out[j].dv -= q.inv*dv
+            }
+        }
+    }
+    out
+}
+
+priv fn axis(x: f64, u: f64, radius: f64, extent: f64, dt: f64) -> (f64, f64) {
+    let pos = x + dt*u
+    let high = extent - radius
+    let bounce = (pos < radius && u < 0.0) || (pos > high && u > 0.0)
+    (std.num.max(radius, std.num.min(high, pos)), if bounce { -0.5*u } else { u })
+}
+
+/// Semi-implicit Euler with half-speed wall rebounds. Zero inverse mass pins a particle.
+pub fn advance(p: Particle, response: Response, width: f64, height: f64, dt: f64) -> Particle {
+    if p.inv == 0.0 { return p }
+    let (x, u) = axis(p.x, p.u + dt*response.du, p.radius, width, dt)
+    let (y, v) = axis(p.y, p.v + dt*response.dv, p.radius, height, dt)
+    Particle { x: x, y: y, u: u, v: v, radius: p.radius, inv: p.inv }
+}

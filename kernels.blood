@@ -1,0 +1,118 @@
+// foreman/win-8582.1
+namespace cold_physics
+
+/// OpenCL C 1.2. Dispatch kernels in declaration order on an in-order queue.
+/// Use cols * rows work items for clear_grid and exactly n for the other passes.
+/// posvel = (x,y,u,v), attr = (radius,inverse mass), output = (du,dv,density,contacts).
+pub fn source() -> str {
+    r#"
+#define EMPTY_INDEX 0xffffffffu
+
+inline int2 cell_for(float2 point, uint cols, uint rows, float cell) {
+    return convert_int2_rtz(clamp(point / cell, (float2)(0.0f),
+                                  (float2)(cols - 1, rows - 1)));
+}
+
+// Only needed for coincident centers. Smaller tiers lead the pair in eco.
+inline int radius_tier(float r) {
+    return max(0, ilogb(r) + 5 + (r > ldexp(1.0f, ilogb(r))));
+}
+
+__kernel void clear_grid(__global uint *heads) {
+    heads[get_global_id(0)] = EMPTY_INDEX;
+}
+
+__kernel void index_grid(__global const float4 *posvel, __global uint *heads,
+                         __global uint *next, uint cols, uint rows, float cell) {
+    uint i = get_global_id(0);
+    int2 c = cell_for(posvel[i].xy, cols, rows, cell);
+    next[i] = atomic_xchg(&heads[c.y * cols + c.x], i);
+}
+
+// Specialize a shared neighbor walk for density and force. The force pass
+// accesses scalar output lanes so each density remains read-only throughout.
+inline void gather(uint i, int forces, __global const float4 *posvel,
+                   __global const float2 *attr, __global const uint *heads,
+                   __global const uint *next, __global float *out,
+                   uint cols, uint rows, float cell) {
+    float4 p = posvel[i];
+    float2 a = attr[i];
+    int2 c = cell_for(p.xy, cols, rows, cell);
+    const int reach = 1;
+    int2 low = max(c - reach, (int2)(0));
+    int2 high = min(c + reach, (int2)(cols - 1, rows - 1));
+    float rho = forces ? out[4*i+2] : 1.0f;
+    float2 dv = (float2)(0.0f);
+    float count = 0.0f;
+    for (int y = low.y; y <= high.y; ++y) {
+        for (int x = low.x; x <= high.x; ++x) {
+            for (uint j = heads[y*cols+x]; j != EMPTY_INDEX; j = next[j]) {
+                if (i == j) continue;
+                float4 q = posvel[j];
+                float2 b = attr[j];
+                float2 delta = p.xy - q.xy;
+                float d2 = dot(delta, delta);
+                float r = a.x + b.x;
+                float h = 1.6f * r;
+                if (d2 >= h*h) continue;
+                float d = sqrt(d2);
+                float w = 1.0f - d/h;
+                if (!forces) {
+                    rho += w*w*w;
+                    continue;
+                }
+                count += d < r ? 1.0f : 0.0f;
+                if (a.y == 0.0f) continue;
+                float2 n;
+                if (d > 1e-7f) {
+                    n = delta/d;
+                } else {
+                    int ti = radius_tier(a.x), tj = radius_tier(b.x);
+                    n = (float2)((ti == tj ? i < j : ti < tj) ? 1.0f : -1.0f, 0.0f);
+                }
+                float2 relative = q.zw - p.zw;
+                float other = out[4*j+2];
+                float pressure = 0.024f*r*fmax(0.0f, rho+other-2.15f)*w*w;
+                float surface = 0.0015f*r*w*(1.0f-w);
+                float contact = d < r ? 0.14f*(r-d) + 0.24f*fmax(dot(n, relative), 0.0f) : 0.0f;
+                float viscosity = 0.045f*w*w + (d < r ? 0.025f : 0.0f);
+                float impulse = (pressure+contact-surface)/(rho*other);
+                dv += (n*impulse + viscosity*relative)*(a.y/(a.y+b.y));
+            }
+        }
+    }
+    if (forces) {
+        out[4*i] = dv.x;
+        out[4*i+1] = dv.y;
+        out[4*i+3] = count;
+    } else {
+        out[4*i+2] = rho;
+    }
+}
+
+__kernel void density_grid(__global const float4 *posvel, __global const float2 *attr,
+                           __global const uint *heads, __global const uint *next,
+                           __global float *out, uint cols, uint rows, float cell) {
+    gather(get_global_id(0), 0, posvel, attr, heads, next, out, cols, rows, cell);
+}
+
+__kernel void solve_grid(__global const float4 *posvel, __global const float2 *attr,
+                         __global const uint *heads, __global const uint *next,
+                         __global float *out, uint cols, uint rows, float cell) {
+    gather(get_global_id(0), 1, posvel, attr, heads, next, out, cols, rows, cell);
+}
+
+__kernel void integrate(__global float4 *posvel, __global const float2 *attr,
+                        __global const float4 *out, float width, float height, float dt) {
+    uint i = get_global_id(0);
+    if (attr[i].y == 0.0f) return;
+    float4 p = posvel[i];
+    float2 v = p.zw + dt*out[i].xy;
+    float2 x = p.xy + dt*v;
+    float2 lo = (float2)(attr[i].x);
+    float2 hi = (float2)(width, height) - lo;
+    v = select(v, -0.5f*v, ((x < lo) & (v < 0.0f)) | ((x > hi) & (v > 0.0f)));
+    posvel[i] = (float4)(clamp(x, lo, hi), v);
+}
+"#
+}
